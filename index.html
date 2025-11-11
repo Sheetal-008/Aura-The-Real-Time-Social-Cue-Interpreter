@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en" class="h-full">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Aura - Real-time Social Cue Interpreter</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    },
+                },
+            },
+        }
+    </script>
+
+    <!-- 1. Core TF.js libraries -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-core@4.20.0/dist/tf-core.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgl@4.20.0/dist/tf-backend-webgl.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-converter@4.20.0/dist/tf-converter.min.js"></script>
+    
+    <!-- 2. Face Landmark libraries -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/face-landmarks-detection@1.0.5/dist/face-landmarks-detection.min.js"></script>
+
+    <!-- 3. Pose Detection libraries -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@2.1.3/dist/pose-detection.min.js"></script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+        }
+        
+        .video-container {
+            position: relative;
+            width: 100%;
+            max-width: 640px;
+        }
+        #video-canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+        #webcam, #video-canvas {
+            transform: scaleX(-1); /* Mirror effect */
+        }
+        /* Style for the feedback tags */
+        .cue-tag {
+            display: inline-block;
+            background-color: #0e7490; /* cyan-700 */
+            color: #cffafe; /* cyan-100 */
+            padding: 4px 12px;
+            border-radius: 9999px; /* rounded-full */
+            font-size: 0.875rem; /* text-sm */
+            font-weight: 500; /* font-medium */
+            margin: 4px;
+        }
+    </style>
+</head>
+<body class="bg-gray-900 text-gray-100 flex items-center justify-center min-h-screen p-4">
+
+    <div class="w-full max-w-2xl">
+        <h1 class="text-3xl font-bold text-center mb-6">Aura: Social Cue Interpreter</h1>
+
+        <div class="video-container bg-gray-800 rounded-lg shadow-lg overflow-hidden">
+            <video id="webcam" autoplay muted playsinline class="w-full h-auto"></video>
+            <canvas id="video-canvas"></canvas>
+        </div>
+
+        <div id="feedback-box" class="mt-6 p-4 bg-gray-800 rounded-lg shadow-inner min-h-[8rem]">
+            <h2 class="text-xl font-semibold mb-2">Real-time Cues</h2>
+            <!-- STEP 4: This is where we will inject our cue "tags" -->
+            <div id="feedback-cues" class="flex flex-wrap gap-2">
+                <p id="feedback-text" class="text-lg text-cyan-400">Initializing webcam...</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- STEP 4: Updated JavaScript with Analysis Logic -->
+    <script>
+        const videoEl = document.getElementById('webcam');
+        const canvasEl = document.getElementById('video-canvas');
+        const feedbackText = document.getElementById('feedback-text');
+        const feedbackCues = document.getElementById('feedback-cues'); // NEW: Cues container
+        
+        let ctx;
+        let faceDetector;
+        let poseDetector;
+
+        let modelsReady = { face: false, pose: false };
+
+        // --- Model Loading (from Step 3, no changes) ---
+
+        async function startWebcam() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: true, 
+                    audio: false 
+                });
+                videoEl.srcObject = stream;
+                feedbackText.textContent = "Webcam active. Loading models...";
+            } catch (err) {
+                console.error("Error accessing webcam:", err);
+                feedbackText.textContent = "Error: Could not access webcam. Please grant permission.";
+            }
+        }
+
+        function updateModelReadyStatus() {
+            if (modelsReady.face && modelsReady.pose) {
+                feedbackText.textContent = ""; // Clear loading text
+                runDetection(); // Start the loop!
+            } else if (modelsReady.face) {
+                feedbackText.textContent = "Face model loaded. Loading pose model...";
+            } else {
+                feedbackText.textContent = "Loading face model...";
+            }
+        }
+
+        async function loadFaceModel() {
+            await tf.setBackend('webgl');
+            const model = faceLandmarksDetection.SupportedModels.MediaPipeFaceMesh;
+            const detectorConfig = {
+                runtime: 'tfjs', 
+                maxFaces: 1
+            };
+            
+            try {
+                faceDetector = await faceLandmarksDetection.createDetector(model, detectorConfig);
+                console.log("Face model loaded.");
+                modelsReady.face = true;
+                updateModelReadyStatus();
+            } catch (error) {
+                console.error("Error loading face model:", error);
+                feedbackText.textContent = `Error loading face model: ${error.message}`;
+            }
+        }
+
+        async function loadPoseModel() {
+            const model = poseDetection.SupportedModels.MoveNet;
+            const detectorConfig = {
+                modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING,
+            };
+
+            try {
+                poseDetector = await poseDetection.createDetector(model, detectorConfig);
+                console.log("Pose model loaded.");
+                modelsReady.pose = true;
+                updateModelReadyStatus();
+            } catch (error) {
+                console.error("Error loading pose model:", error);
+                feedbackText.textContent = `Error loading pose model: ${error.message}`;
+            }
+        }
+
+        // --- NEW: STEP 4 Analysis Logic ---
+
+        // Keypoint indices from the MediaPipeFaceMesh model
+        const LIPS_UPPER_INNER = 13;
+        const LIPS_LOWER_INNER = 14;
+        const MOUTH_CORNER_LEFT = 61;
+        const MOUTH_CORNER_RIGHT = 291;
+        const LEFT_EAR_APPROX = 130;
+        const RIGHT_EAR_APPROX = 359;
+        
+        /**
+         * Analyzes face keypoints to detect expression.
+         * @param {Array} keypoints - Array of 478 face keypoints.
+         * @returns {string} - "Smiling", "Frowning / Sad", or "Neutral Expression"
+         */
+        function analyzeExpression(keypoints) {
+            if (!keypoints || keypoints.length === 0) return "Neutral Expression";
+
+            const lipUpper = keypoints[LIPS_UPPER_INNER];
+            const lipLower = keypoints[LIPS_LOWER_INNER];
+            const mouthLeft = keypoints[MOUTH_CORNER_LEFT];
+            const mouthRight = keypoints[MOUTH_CORNER_RIGHT];
+
+            if (!lipUpper || !lipLower || !mouthLeft || !mouthRight) return "Neutral Expression";
+
+            const mouthWidth = Math.abs(mouthLeft.x - mouthRight.x);
+
+            // --- 1. Check for open-mouthed smile (original logic) ---
+            const lipDistance = Math.abs(lipUpper.y - lipLower.y);
+            const openSmileRatio = lipDistance / mouthWidth;
+
+            if (lipDistance > 3 && openSmileRatio > 0.15 && openSmileRatio < 0.45) {
+                return "Smiling";
+            }
+
+            // --- 2. NEW: Check for corner upturn/downturn ---
+            
+            // Get Y-coordinate for the center of the lip line
+            const centerLipY = (lipUpper.y + lipLower.y) / 2;
+            
+            // Get average Y-coordinate for the mouth corners
+            const avgCornerY = (mouthLeft.y + mouthRight.y) / 2;
+
+            // Calculate the vertical difference.
+            // Remember, smaller Y is higher on the screen.
+            // Positive value means corners are *lower* than the center (Frown).
+            // Negative value means corners are *higher* than the center (Smile).
+            const verticalDelta = avgCornerY - centerLipY;
+
+            // Normalize by mouth width to make it scale-independent
+            const expressionRatio = verticalDelta / mouthWidth;
+
+            // These thresholds are guesses and need tuning!
+            const frownThreshold = 0.03; // corners 3% of mouth-width *lower* than center
+            const smileThreshold = -0.04; // corners 4% of mouth-width *higher* than center
+
+            if (expressionRatio < smileThreshold) {
+                return "Smiling";
+            }
+            
+            if (expressionRatio > frownThreshold) {
+                return "Frowning / Sad";
+            }
+
+            return "Neutral Expression";
+        }
+
+        /**
+         * Analyzes pose and face to detect "leaning in" (engagement).
+         * @param {Map} poseKeypoints - Map of pose keypoints by name.
+         * @param {Array} faceKeypoints - Array of 478 face keypoints.
+         * @returns {string} - "Engaged (Leaning In)", "Disengaged (Leaning Out)", or "Neutral Stance"
+         */
+        function analyzeEngagement(poseKeypoints, faceKeypoints) {
+            if (!poseKeypoints || !faceKeypoints || faceKeypoints.length === 0) return "Neutral Stance";
+
+            const leftShoulder = poseKeypoints.get('left_shoulder');
+            const rightShoulder = poseKeypoints.get('right_shoulder');
+            const leftEar = faceKeypoints[LEFT_EAR_APPROX];
+            const rightEar = faceKeypoints[RIGHT_EAR_APPROX];
+
+            if (!leftShoulder || !rightShoulder || !leftEar || !rightEar ||
+                leftShoulder.score < 0.3 || rightShoulder.score < 0.3) {
+                return "Neutral Stance";
+            }
+
+            // 1. Calculate pixel width between shoulders
+            const shoulderWidth = Math.abs(leftShoulder.x - rightShoulder.x);
+            // 2. Calculate pixel width of the head
+            const faceWidth = Math.abs(leftEar.x - rightEar.x);
+            // 3. Create a ratio. This helps normalize for distance.
+            const engagementRatio = shoulderWidth / faceWidth;
+
+            // These thresholds are guesses and need to be tuned!
+            // A "neutral" ratio might be ~3.0.
+            // When you lean in, your shoulders appear wider = higher ratio.
+            if (engagementRatio > 3.8) {
+                return "Engaged (Leaning In)";
+            }
+            // When you lean out, your head appears wider = lower ratio.
+            if (engagementRatio < 2.7) {
+                return "Disengaged (Leaning Out)";
+            }
+            return "Neutral Stance";
+        }
+
+        // --- UPDATED: Main Detection Loop ---
+        async function runDetection() {
+            if (!modelsReady.face || !modelsReady.pose) return;
+
+            try {
+                // 1. Get predictions
+                const [faces, poses] = await Promise.all([
+                    faceDetector.estimateFaces(videoEl, { flipHorizontal: false }),
+                    poseDetector.estimatePoses(videoEl, { flipHorizontal: false })
+                ]);
+
+                ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
+
+                let faceKeypoints = null;
+                let poseKeypointMap = null;
+                let cues = []; // Array to hold our cues
+
+                // 2. Process and draw face
+                if (faces.length > 0) {
+                    faceKeypoints = faces[0].keypoints;
+                    drawFaceLandmarks(faceKeypoints);
+                    // Run face analysis
+                    cues.push(analyzeExpression(faceKeypoints)); // <-- MODIFIED THIS LINE
+                } else {
+                    cues.push("Looking for face...");
+                }
+
+                // 3. Process and draw pose
+                if (poses.length > 0) {
+                    poseKeypointMap = new Map(poses[0].keypoints.map(p => [p.name, p]));
+                    drawPose(poses[0].keypoints);
+                } else {
+                    cues.push("Looking for pose...");
+                }
+                
+                // 4. Run combined analysis
+                // This check ensures we have data from *both* models
+                if (poseKeypointMap && faceKeypoints) {
+                    cues.push(analyzeEngagement(poseKeypointMap, faceKeypoints));
+                }
+
+                // 5. Update the UI
+                updateFeedbackUI(cues);
+
+            } catch (error) {
+                console.error("Error during detection:", error);
+            }
+
+            requestAnimationFrame(runDetection);
+        }
+
+        /**
+         * NEW: Updates the feedback box with cue "tags"
+         */
+        function updateFeedbackUI(cues) {
+            feedbackCues.innerHTML = ""; // Clear old cues
+            
+            if (cues.length === 0) {
+                feedbackCues.innerHTML = `<p class="text-lg text-cyan-400">Analyzing...</p>`;
+                return;
+            }
+
+            for (const cue of cues) {
+                const tag = document.createElement('span');
+                tag.className = 'cue-tag';
+                tag.textContent = cue;
+                feedbackCues.appendChild(tag);
+            }
+        }
+
+
+        // --- Draw Functions (from Step 3) ---
+        function drawFaceLandmarks(keypoints) {
+            ctx.fillStyle = 'rgba(74, 222, 128, 0.7)'; // Green
+            for (const point of keypoints) {
+                ctx.beginPath();
+                ctx.arc(point.x, point.y, 2, 0, 2 * Math.PI);
+                ctx.fill();
+            }
+        }
+
+        function drawPose(keypoints) {
+            ctx.fillStyle = 'rgba(234, 179, 8, 0.9)'; // Yellow
+            ctx.strokeStyle = 'rgba(234, 179, 8, 0.9)';
+            ctx.lineWidth = 2;
+
+            for (const point of keypoints) {
+                if (point.score > 0.3) {
+                    ctx.beginPath();
+                    ctx.arc(point.x, point.y, 4, 0, 2 * Math.PI);
+                    ctx.fill();
+                }
+            }
+
+            const connections = [
+                ['left_shoulder', 'right_shoulder'], ['left_shoulder', 'left_hip'],
+                ['right_shoulder', 'right_hip'], ['left_hip', 'right_hip'],
+                ['left_shoulder', 'left_elbow'], ['left_elbow', 'left_wrist'],
+                ['right_shoulder', 'right_elbow'], ['right_elbow', 'right_wrist'],
+            ];
+
+            const keypointMap = new Map();
+            for (const point of keypoints) {
+                keypointMap.set(point.name, point);
+            }
+
+            for (const [startName, endName] of connections) {
+                const startPoint = keypointMap.get(startName);
+                const endPoint = keypointMap.get(endName);
+
+                if (startPoint.score > 0.3 && endPoint.score > 0.3) {
+                    ctx.beginPath();
+                    ctx.moveTo(startPoint.x, startPoint.y);
+                    ctx.lineTo(endPoint.x, endPoint.y);
+                    ctx.stroke();
+                }
+            }
+        }
+
+        // --- Startup (from Step 3) ---
+        videoEl.onloadedmetadata = () => {
+            console.log("Video metadata loaded.");
+            
+            videoEl.width = videoEl.videoWidth;
+            videoEl.height = videoEl.videoHeight;
+            canvasEl.width = videoEl.videoWidth;
+            canvasEl.height = videoEl.videoHeight;
+
+            ctx = canvasEl.getContext('2d');
+            ctx.translate(canvasEl.width, 0);
+            ctx.scale(-1, 1);
+
+            console.log(`Canvas and video dimensions set to: ${videoEl.width}x${videoEl.height}`);
+            
+            loadFaceModel();
+            loadPoseModel();
+        };
+
+        document.addEventListener('DOMContentLoaded', startWebcam);
+    </script>
+</body>
+</html>
